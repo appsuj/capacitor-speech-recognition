@@ -49,7 +49,10 @@ export interface SpeechRecognitionStartOptions {
    * `preferLegacyRecognizer` — so contextual strings and on-device recognition can
    * be used together.
    *
-   * Ignored by Android and by the iOS 26+ `SpeechAnalyzer` path.
+   * On Android 13+ (API 33+), these are forwarded as
+   * `RecognizerIntent.EXTRA_BIASING_STRINGS`. The installed recognition
+   * service may ignore them. They are ignored by the iOS 26+
+   * `SpeechAnalyzer` path.
    */
   contextualStrings?: string[];
   /**

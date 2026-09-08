@@ -33,6 +33,7 @@ import java.util.Locale;
 import java.util.concurrent.Executor;
 import java.util.concurrent.locks.ReentrantLock;
 import org.json.JSONArray;
+import org.json.JSONException;
 
 @CapacitorPlugin(
     name = "SpeechRecognition",
@@ -80,6 +81,7 @@ public class SpeechRecognitionPlugin extends Plugin implements Constants {
     private boolean lastPartialResults = false;
     private int lastAllowForSilence = 0;
     private boolean lastUseOnDeviceRecognition = false;
+    private ArrayList<String> lastContextualStrings = new ArrayList<>();
 
     private PluginCall activeStartCall;
     private ListeningState state = ListeningState.IDLE;
@@ -171,6 +173,10 @@ public class SpeechRecognitionPlugin extends Plugin implements Constants {
         int allowForSilence = call.getInt("allowForSilence", 0);
         boolean continuousPTT = call.getBoolean("continuousPTT", false);
         boolean muteRecognizerBeepOption = call.getBoolean("muteRecognizerBeep", continuousPTT);
+        ArrayList<String> contextualStrings = readContextualStrings(call);
+        if (contextualStrings == null) {
+            return;
+        }
 
         if (useOnDeviceRecognition && popup) {
             call.reject("On-device recognition is not supported with popup mode on Android.");
@@ -214,6 +220,7 @@ public class SpeechRecognitionPlugin extends Plugin implements Constants {
             lastPartialResults = partialResults;
             lastAllowForSilence = allowForSilence;
             lastUseOnDeviceRecognition = useOnDeviceRecognition;
+            lastContextualStrings = contextualStrings;
             activeStartCall = null;
             sessionId++;
             currentSessionId = sessionId;
@@ -593,6 +600,10 @@ public class SpeechRecognitionPlugin extends Plugin implements Constants {
         intent.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, partialResults);
         intent.putExtra("android.speech.extra.DICTATION_MODE", partialResults);
 
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !lastContextualStrings.isEmpty()) {
+            intent.putStringArrayListExtra(RecognizerIntent.EXTRA_BIASING_STRINGS, new ArrayList<>(lastContextualStrings));
+        }
+
         if (useOnDeviceRecognition) {
             intent.putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true);
         }
@@ -613,6 +624,34 @@ public class SpeechRecognitionPlugin extends Plugin implements Constants {
         }
 
         return intent;
+    }
+
+    private ArrayList<String> readContextualStrings(PluginCall call) {
+        JSArray values = call.getArray("contextualStrings", null);
+        ArrayList<String> contextualStrings = new ArrayList<>();
+        if (values == null) {
+            return contextualStrings;
+        }
+
+        try {
+            for (int index = 0; index < values.length(); index++) {
+                Object value = values.get(index);
+                if (!(value instanceof String)) {
+                    call.reject("contextualStrings must contain only strings.");
+                    return null;
+                }
+
+                String contextualString = ((String) value).trim();
+                if (!contextualString.isEmpty() && !contextualStrings.contains(contextualString)) {
+                    contextualStrings.add(contextualString);
+                }
+            }
+        } catch (JSONException exception) {
+            call.reject("Unable to read contextualStrings.");
+            return null;
+        }
+
+        return contextualStrings;
     }
 
     private void rebuildRecognizerLocked(PluginCall call, boolean partialResults, boolean useOnDeviceRecognition, long currentSessionId) {

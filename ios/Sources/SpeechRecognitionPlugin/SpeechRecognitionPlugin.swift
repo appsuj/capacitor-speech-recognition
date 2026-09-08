@@ -177,7 +177,6 @@ public final class SpeechRecognitionPlugin: CAPPlugin, CAPBridgedPlugin {
 
         pendingStopReason = .userStop
         emitStoppingIfNeeded(sessionId: sessionId, reason: .userStop, errorCode: nil)
-        rejectPendingStartCallIfNeeded(message: "Recognition stopped before final results were produced.")
 
         if #available(iOS 26.0, *), let modernSession = modernRecognitionSession as? SpeechAnalyzerRecognitionSession {
             Task { @MainActor in
@@ -188,8 +187,17 @@ public final class SpeechRecognitionPlugin: CAPPlugin, CAPBridgedPlugin {
             return
         }
 
-        clearLegacyRecognitionResources()
-        finishSessionIfNeeded(sessionId: sessionId, reason: .userStop, errorCode: nil, sessionAlreadyStopped: true)
+        // End the audio stream without cancelling the recognition task. In
+        // complete-only mode the pending start call is resolved by the final
+        // SFSpeechRecognitionResult produced after endAudio().
+        if audioEngine.isRunning {
+            audioEngine.stop()
+        }
+        if hasInstalledTap {
+            audioEngine.inputNode.removeTap(onBus: 0)
+            hasInstalledTap = false
+        }
+        recognitionRequest?.endAudio()
         call.resolve()
     }
 
@@ -584,6 +592,14 @@ public final class SpeechRecognitionPlugin: CAPPlugin, CAPBridgedPlugin {
         recognitionTask?.cancel()
         recognitionTask = nil
         speechRecognizer = nil
+
+        // Speech recognition changes the shared iOS audio session to
+        // play-and-record. Restore a normal speaker playback session so
+        // WebView HTMLAudioElement playback is not left attenuated.
+        let session = AVAudioSession.sharedInstance()
+        try? session.setActive(false, options: [.notifyOthersOnDeactivation])
+        try? session.setCategory(.playback, mode: .spokenAudio, options: [.allowBluetoothA2DP])
+        try? session.setActive(true)
     }
 
     private func finishSessionIfNeeded(
