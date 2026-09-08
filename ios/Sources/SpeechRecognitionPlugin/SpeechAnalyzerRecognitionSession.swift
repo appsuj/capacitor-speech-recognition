@@ -69,6 +69,7 @@ final class SpeechAnalyzerRecognitionSession {
     private var resultTask: Task<Void, Never>?
     private var hasInstalledTap = false
     private var isTearingDown = false
+    private var hasTornDown = false
     private var isAudioSessionActive = false
 
     var onListeningStarted: VoidHandler?
@@ -87,6 +88,7 @@ final class SpeechAnalyzerRecognitionSession {
     }
 
     func start() async throws {
+        hasTornDown = false
         guard SpeechTranscriber.isAvailable else {
             throw SpeechAnalyzerRecognitionError.unavailable
         }
@@ -206,15 +208,12 @@ final class SpeechAnalyzerRecognitionSession {
     }
 
     private func teardown(notifyStopped: Bool) async {
-        if isTearingDown {
+        if isTearingDown || hasTornDown {
             return
         }
 
         isTearingDown = true
-
-        let currentTask = resultTask
         resultTask = nil
-        currentTask?.cancel()
 
         if audioEngine.isRunning {
             audioEngine.stop()
@@ -228,6 +227,8 @@ final class SpeechAnalyzerRecognitionSession {
         analyzerInputContinuation?.finish()
         analyzerInputContinuation = nil
 
+        // Keep the result task alive while the analyzer flushes its input. The
+        // final transcript is emitted from the result stream during this call.
         do {
             try await analyzer?.finalizeAndFinishThroughEndOfInput()
         } catch {
@@ -241,6 +242,7 @@ final class SpeechAnalyzerRecognitionSession {
         await modelManager.releaseLocales()
         deactivateAudioSessionIfNeeded()
 
+        hasTornDown = true
         isTearingDown = false
 
         if notifyStopped {
