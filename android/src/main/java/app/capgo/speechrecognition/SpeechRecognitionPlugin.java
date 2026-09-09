@@ -45,7 +45,10 @@ public class SpeechRecognitionPlugin extends Plugin implements Constants {
     private static final String TAG = "SpeechRecognition";
     private static final String PLUGIN_VERSION = "8.1.11";
     private static final int FORCE_STOP_TIMEOUT_MS = 1500;
-    private static final int STOP_FALLBACK_TIMEOUT_MS = 500;
+    // Platform recognizers can take longer than the on-device recognizer to
+    // deliver final results after stopListening(). Keep the session alive long
+    // enough for the JS service's final-result timeout to observe that result.
+    private static final int STOP_FALLBACK_TIMEOUT_MS = 3000;
     private static final int CONTINUOUS_RESTART_DELAY_MS = 100;
 
     private enum ListeningState {
@@ -119,37 +122,41 @@ public class SpeechRecognitionPlugin extends Plugin implements Constants {
             return;
         }
 
-        final SpeechRecognizer supportChecker;
-        try {
-            supportChecker = SpeechRecognizer.createOnDeviceSpeechRecognizer(bridge.getActivity());
-        } catch (UnsupportedOperationException ex) {
-            call.resolve(new JSObject().put("available", false));
-            return;
-        }
-
-        Intent intent = buildRecognizerIntent(language, MAX_RESULTS, null, false, 0, true);
-        supportChecker.checkRecognitionSupport(
-            intent,
-            mainExecutor(),
-            new RecognitionSupportCallback() {
-                @Override
-                public void onSupportResult(RecognitionSupport support) {
-                    boolean available =
-                        isLanguageSupported(language, support.getInstalledOnDeviceLanguages()) ||
-                        isLanguageSupported(language, support.getSupportedOnDeviceLanguages()) ||
-                        isLanguageSupported(language, support.getPendingOnDeviceLanguages());
-                    supportChecker.destroy();
-                    call.resolve(new JSObject().put("available", available));
-                }
-
-                @Override
-                public void onError(int error) {
-                    Logger.warn(TAG, "On-device recognition support check failed: " + getErrorText(error));
-                    supportChecker.destroy();
-                    call.resolve(new JSObject().put("available", false));
-                }
+        // Capacitor invokes plugin methods on its worker thread, while every
+        // SpeechRecognizer API must be called from Android's main thread.
+        handler.post(() -> {
+            final SpeechRecognizer supportChecker;
+            try {
+                supportChecker = SpeechRecognizer.createOnDeviceSpeechRecognizer(bridge.getActivity());
+            } catch (UnsupportedOperationException ex) {
+                call.resolve(new JSObject().put("available", false));
+                return;
             }
-        );
+
+            Intent intent = buildRecognizerIntent(language, MAX_RESULTS, null, false, 0, true);
+            supportChecker.checkRecognitionSupport(
+                intent,
+                mainExecutor(),
+                new RecognitionSupportCallback() {
+                    @Override
+                    public void onSupportResult(RecognitionSupport support) {
+                        boolean available =
+                            isLanguageSupported(language, support.getInstalledOnDeviceLanguages()) ||
+                            isLanguageSupported(language, support.getSupportedOnDeviceLanguages()) ||
+                            isLanguageSupported(language, support.getPendingOnDeviceLanguages());
+                        supportChecker.destroy();
+                        call.resolve(new JSObject().put("available", available));
+                    }
+
+                    @Override
+                    public void onError(int error) {
+                        Logger.warn(TAG, "On-device recognition support check failed: " + getErrorText(error));
+                        supportChecker.destroy();
+                        call.resolve(new JSObject().put("available", false));
+                    }
+                }
+            );
+        });
     }
 
     @PluginMethod
@@ -699,15 +706,14 @@ public class SpeechRecognitionPlugin extends Plugin implements Constants {
                         isLanguageSupported(language, support.getPendingOnDeviceLanguages());
 
                     if (!supported) {
-                        if (call != null) {
-                            call.reject("On-device recognition is not available for language: " + language);
-                        }
-                        emitErrorEvent(
-                            "UNSUPPORTED_LOCALE",
-                            "On-device recognition is not available for language: " + language,
-                            currentSessionId
+                        fallbackToPlatformRecognition(
+                            intent,
+                            partialResults,
+                            call,
+                            currentSessionId,
+                            restarting,
+                            "On-device recognition is not available for language: " + language
                         );
-                        finishSession(currentSessionId, "error", "UNSUPPORTED_LOCALE");
                         return;
                     }
 
@@ -721,16 +727,51 @@ public class SpeechRecognitionPlugin extends Plugin implements Constants {
 
                 @Override
                 public void onError(int error) {
-                    String errorCode = getErrorCode(error);
-                    String message = getErrorText(error);
-                    if (call != null) {
-                        call.reject(message);
-                    }
-                    emitErrorEvent(errorCode, message, currentSessionId);
-                    finishSession(currentSessionId, "error", errorCode);
+                    fallbackToPlatformRecognition(
+                        intent,
+                        partialResults,
+                        call,
+                        currentSessionId,
+                        restarting,
+                        "On-device recognition support check failed: " + getErrorText(error)
+                    );
                 }
             }
         );
+    }
+
+    private void fallbackToPlatformRecognition(
+        Intent intent,
+        boolean partialResults,
+        PluginCall call,
+        long currentSessionId,
+        boolean restarting,
+        String reason
+    ) {
+        Logger.warn(TAG, reason + ". Falling back to the platform recognizer.");
+
+        try {
+            lock.lock();
+            if (currentSessionId != sessionId || state == ListeningState.IDLE) {
+                return;
+            }
+
+            intent.removeExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE);
+            lastUseOnDeviceRecognition = false;
+            rebuildRecognizerLocked(call, partialResults, false, currentSessionId);
+        } catch (Exception ex) {
+            Logger.error(TAG, "Unable to fall back to the platform recognizer", ex);
+            if (call != null) {
+                call.reject(ex.getMessage());
+            }
+            emitErrorEvent("START_FAILED", ex.getMessage(), currentSessionId);
+            finishSession(currentSessionId, "error", "START_FAILED");
+            return;
+        } finally {
+            lock.unlock();
+        }
+
+        startInlineListening(intent, partialResults, call, currentSessionId, restarting);
     }
 
     private void triggerOnDeviceModelDownload(
@@ -1246,6 +1287,13 @@ public class SpeechRecognitionPlugin extends Plugin implements Constants {
                         }
                         finalPayload.put("accumulatedText", accumulatedText.trim());
                     }
+                }
+
+                // A stop request may already have queued finishSession(). Mark the
+                // complete-only call as settled before resolving it so that cleanup
+                // cannot reject the same call after a valid final result arrives.
+                if (!restartContinuous && call != null && !partialResults && activeStartCall == call) {
+                    activeStartCall = null;
                 }
             } finally {
                 lock.unlock();
