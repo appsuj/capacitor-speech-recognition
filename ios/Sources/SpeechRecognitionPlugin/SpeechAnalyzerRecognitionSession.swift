@@ -255,11 +255,19 @@ final class SpeechAnalyzerRecognitionSession {
             return
         }
 
+        let session = AVAudioSession.sharedInstance()
         do {
-            try AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
+            try session.setActive(false, options: [.notifyOthersOnDeactivation])
         } catch {
             // Ignore deactivation failures during cleanup.
         }
+
+        // SpeechAnalyzer uses a play-and-record session while listening. Restore
+        // the speaker playback session before notifying JavaScript that speech
+        // has ended; otherwise the next app sound can be attenuated or routed
+        // through the receiver until iOS finishes restoring the session.
+        try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers, .allowBluetoothA2DP])
+        try? session.setActive(true)
 
         isAudioSessionActive = false
     }

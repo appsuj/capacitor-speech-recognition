@@ -598,7 +598,7 @@ public final class SpeechRecognitionPlugin: CAPPlugin, CAPBridgedPlugin {
         // WebView HTMLAudioElement playback is not left attenuated.
         let session = AVAudioSession.sharedInstance()
         try? session.setActive(false, options: [.notifyOthersOnDeactivation])
-        try? session.setCategory(.playback, mode: .spokenAudio, options: [.allowBluetoothA2DP])
+        try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers, .allowBluetoothA2DP])
         try? session.setActive(true)
     }
 
