@@ -9,7 +9,6 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
-import android.speech.ModelDownloadListener;
 import android.speech.RecognitionListener;
 import android.speech.RecognitionSupport;
 import android.speech.RecognitionSupportCallback;
@@ -781,13 +780,23 @@ public class SpeechRecognitionPlugin extends Plugin implements Constants {
         long currentSessionId,
         boolean restarting
     ) {
-        speechRecognizer.triggerModelDownload(
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            fallbackToPlatformRecognition(
+                intent,
+                partialResults,
+                call,
+                currentSessionId,
+                restarting,
+                "On-device model downloads require Android 14"
+            );
+            return;
+        }
+
+        Api34ModelDownload.trigger(
+            speechRecognizer,
             intent,
             mainExecutor(),
-            new ModelDownloadListener() {
-                @Override
-                public void onProgress(int completedPercent) {}
-
+            new Api34ModelDownload.Callback() {
                 @Override
                 public void onSuccess() {
                     startInlineListening(intent, partialResults, call, currentSessionId, restarting);
